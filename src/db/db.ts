@@ -68,14 +68,38 @@ const sanitizeForFirestore = (data: any): any => {
   return JSON.parse(JSON.stringify(data));
 };
 
-const syncTableToFirestore = (name: string, data: any) => {
+const markTableSynced = (name: string, syncedIds?: string[]) => {
+  try {
+    localStorage.removeItem(`goshala_erp_${name}_pending_write`);
+    if (syncedIds && syncedIds.length > 0) {
+      const existing = getStorageItem<string[]>(`goshala_erp_${name}_pending_ids`, []);
+      const syncedSet = new Set(syncedIds);
+      const remaining = existing.filter(id => !syncedSet.has(id));
+      if (remaining.length > 0) {
+        setStorageItem(`goshala_erp_${name}_pending_ids`, remaining);
+      } else {
+        localStorage.removeItem(`goshala_erp_${name}_pending_ids`);
+      }
+    } else {
+      localStorage.removeItem(`goshala_erp_${name}_pending_ids`);
+    }
+  } catch {}
+};
+
+const syncTableToFirestore = (name: string, data: any, syncedIds?: string[]) => {
   try {
     notifySyncStatus('syncing');
     const docRef = doc(db, 'goshala_erp', name);
     const cleanData = sanitizeForFirestore(data);
     const now = Date.now();
     setDoc(docRef, { items: cleanData, updatedAt: now }, { merge: true })
-      .then(() => notifySyncStatus('synced'))
+      .then(() => {
+        markTableSynced(name, syncedIds);
+        try {
+          localStorage.setItem(`goshala_erp_${name}_updatedAt`, String(now));
+        } catch {}
+        notifySyncStatus('synced');
+      })
       .catch(err => {
         console.warn(`Firestore sync warning [${name}]:`, err?.message || err);
         notifySyncStatus('offline');
@@ -106,7 +130,7 @@ export class GoshalaDB {
   }
 
   static init() {
-    const seedVersion = 'v21';
+    const seedVersion = 'v22';
     const isSeeded = localStorage.getItem('goshala_erp_seeded');
     
     if (isSeeded !== seedVersion) {
@@ -128,49 +152,22 @@ export class GoshalaDB {
       const currentVouchers: Voucher[] = currentVouchersStr ? JSON.parse(currentVouchersStr) : [];
       
       if (!currentVouchers || currentVouchers.length === 0) {
-        // Fresh install: Full wipe & seed
-        const savedConfig = localStorage.getItem('goshala_erp_config');
-        const savedPin = localStorage.getItem('goshala_erp_app_pin');
-        
-        const allKeys = Object.keys(localStorage).filter(k => k.startsWith('goshala_erp_') && k !== 'goshala_erp_config' && k !== 'goshala_erp_app_pin');
-        allKeys.forEach(k => localStorage.removeItem(k));
-        
-        if (savedConfig) localStorage.setItem('goshala_erp_config', savedConfig);
-        if (savedPin) localStorage.setItem('goshala_erp_app_pin', savedPin);
-        
-        setStorageItem('goshala_erp_fys', SEED_FYS);
-        setStorageItem('goshala_erp_groups', SEED_GROUPS);
-        setStorageItem('goshala_erp_ledgers', cleanLedgers);
-        setStorageItem('goshala_erp_cost_centers', SEED_COST_CENTERS);
-        setStorageItem('goshala_erp_cows', SEED_COWS);
-        setStorageItem('goshala_erp_bank_accounts', cleanBanks);
-        setStorageItem('goshala_erp_loans', SEED_LOANS);
-        setStorageItem('goshala_erp_contacts', SEED_CONTACTS);
-        setStorageItem('goshala_erp_vouchers', SEED_VOUCHERS);
+        // Fresh install: Seed structural masters only; DO NOT seed SEED_VOUCHERS or SEED_CONTACTS
+        // into localStorage so Firestore remains the single source of truth on first sync.
+        if (!localStorage.getItem('goshala_erp_fys')) setStorageItem('goshala_erp_fys', SEED_FYS);
+        if (!localStorage.getItem('goshala_erp_groups')) setStorageItem('goshala_erp_groups', SEED_GROUPS);
+        if (!localStorage.getItem('goshala_erp_ledgers')) setStorageItem('goshala_erp_ledgers', cleanLedgers);
+        if (!localStorage.getItem('goshala_erp_cost_centers')) setStorageItem('goshala_erp_cost_centers', SEED_COST_CENTERS);
+        if (!localStorage.getItem('goshala_erp_cows')) setStorageItem('goshala_erp_cows', SEED_COWS);
+        if (!localStorage.getItem('goshala_erp_bank_accounts')) setStorageItem('goshala_erp_bank_accounts', cleanBanks);
+        if (!localStorage.getItem('goshala_erp_loans')) setStorageItem('goshala_erp_loans', SEED_LOANS);
+        if (!localStorage.getItem('goshala_erp_contacts')) setStorageItem('goshala_erp_contacts', []);
+        if (!localStorage.getItem('goshala_erp_vouchers')) setStorageItem('goshala_erp_vouchers', []);
       } else {
-        // MIGRATION: Preserve user data, but patch baseline missing seed data
-        
-        // 1. Remove the incorrect monolithic vendor voucher
+        // MIGRATION: Preserve user data cleanly without re-inserting deleted seed vouchers/contacts
         let migratedVouchers = currentVouchers.filter(v => v.id !== 'v-feed-accrual');
-        
-        // 2. Add the split baseline vendor vouchers if missing
-        const newVendorVouchers = SEED_VOUCHERS.filter(sv => 
-          (sv.id === 'v-feed-accrual-parvat' || sv.id === 'v-feed-accrual-dharmendra' || sv.id === 'v-feed-accrual-suner') && 
-          !migratedVouchers.some(cv => cv.id === sv.id)
-        );
-        if (newVendorVouchers.length > 0) {
-          migratedVouchers = [...migratedVouchers, ...newVendorVouchers];
-          setStorageItem('goshala_erp_vouchers', migratedVouchers);
-        }
-        
-        // 3. Update missing contacts
         const currentContactsStr = localStorage.getItem('goshala_erp_contacts');
-        let currentContacts: any[] = currentContactsStr ? JSON.parse(currentContactsStr) : [];
-        const missingContacts = SEED_CONTACTS.filter(sc => !currentContacts.some(cc => cc.id === sc.id));
-        if (missingContacts.length > 0) {
-          currentContacts = [...currentContacts, ...missingContacts];
-          setStorageItem('goshala_erp_contacts', currentContacts);
-        }
+        const currentContacts: any[] = currentContactsStr ? JSON.parse(currentContactsStr) : [];
 
         // 4. MIGRATION v18: Convert Narration Bracket Links to Explicit subLedgerId
         let vouchersMigrated = false;
@@ -217,7 +214,6 @@ export class GoshalaDB {
   
         if (vouchersMigrated) {
           setStorageItem('goshala_erp_vouchers', migratedVouchers);
-          syncTableToFirestore('vouchers', migratedVouchers);
         }
         
         // 5. MIGRATION v19: Fix old VoucherTypes for Purchases and Supplier Payments
@@ -422,11 +418,23 @@ export class GoshalaDB {
   }
 
   static saveTable<T>(name: string, data: T[]): void {
+    const prevItems = getStorageItem<any[]>(`goshala_erp_${name}`, []);
+    const prevIdSet = new Set(Array.isArray(prevItems) ? prevItems.map((p: any) => p?.id).filter(Boolean) : []);
+    const newlyAddedIds = Array.isArray(data)
+      ? data.map((d: any) => d?.id).filter((id: any) => id && !prevIdSet.has(id))
+      : [];
+
     setStorageItem(`goshala_erp_${name}`, data);
     try {
       localStorage.setItem(`goshala_erp_${name}_updatedAt`, String(Date.now()));
+      localStorage.setItem(`goshala_erp_${name}_pending_write`, 'true');
+      if (newlyAddedIds.length > 0) {
+        const existingPending = getStorageItem<string[]>(`goshala_erp_${name}_pending_ids`, []);
+        const mergedPending = Array.from(new Set([...existingPending, ...newlyAddedIds]));
+        setStorageItem(`goshala_erp_${name}_pending_ids`, mergedPending);
+      }
     } catch {}
-    syncTableToFirestore(name, data);
+    syncTableToFirestore(name, data, newlyAddedIds);
   }
 
   static initFirebaseSync() {
@@ -475,31 +483,44 @@ export class GoshalaDB {
             if (remoteItems !== undefined) {
               const localItems = getStorageItem<any[] | null>(`goshala_erp_${tableName}`, null);
               const localUpdatedAt = Number(localStorage.getItem(`goshala_erp_${tableName}_updatedAt`) || 0);
+              const hasPendingWrite = localStorage.getItem(`goshala_erp_${tableName}_pending_write`) === 'true';
+              const pendingIds = getStorageItem<string[]>(`goshala_erp_${tableName}_pending_ids`, []);
 
-              if (localItems === null) {
-                setStorageItem(`goshala_erp_${tableName}`, remoteItems);
-                try {
-                  localStorage.setItem(`goshala_erp_${tableName}_updatedAt`, String(remoteUpdatedAt));
-                } catch {}
-                if (tableName === 'vouchers') {
-                  GoshalaDB.recalculateLedgers();
+              if (localItems === null || !hasPendingWrite) {
+                // Firestore is ALWAYS the single source of truth when there are no pending local writes.
+                // This prevents fresh browsers, cleared caches, or stale devices from ever resurrecting
+                // seed data or deleted vouchers/contacts back into Firestore.
+                if (JSON.stringify(localItems) !== JSON.stringify(remoteItems)) {
+                  setStorageItem(`goshala_erp_${tableName}`, remoteItems);
+                  try {
+                    localStorage.setItem(`goshala_erp_${tableName}_updatedAt`, String(remoteUpdatedAt));
+                    localStorage.removeItem(`goshala_erp_${tableName}_pending_ids`);
+                  } catch {}
+                  if (tableName === 'vouchers' || tableName === 'ledgers' || tableName === 'fys') {
+                    GoshalaDB.recalculateLedgers();
+                  }
+                  window.dispatchEvent(new CustomEvent('goshala_db_updated', { detail: { table: tableName } }));
                 }
-                window.dispatchEvent(new CustomEvent('goshala_db_updated', { detail: { table: tableName } }));
-              } else if (JSON.stringify(localItems) !== JSON.stringify(remoteItems)) {
-                // Safeguard: Check if local has items with unique id that remote is missing
-                if (Array.isArray(localItems) && Array.isArray(remoteItems) && localItems.length > 0 && localItems[0]?.id) {
-                  const remoteIdSet = new Set(remoteItems.map((r: any) => r?.id).filter(Boolean));
-                  const unsyncedLocal = localItems.filter((l: any) => l?.id && !remoteIdSet.has(l.id));
+                return;
+              }
 
-                  if (unsyncedLocal.length > 0) {
-                    // Local has newly created items not yet in remote! Merge to prevent data loss.
-                    const merged = [...remoteItems, ...unsyncedLocal];
+              // There IS an unacknowledged local write made by THIS browser session.
+              if (JSON.stringify(localItems) !== JSON.stringify(remoteItems)) {
+                if (pendingIds.length > 0 && Array.isArray(localItems) && Array.isArray(remoteItems)) {
+                  const remoteIdSet = new Set(remoteItems.map((r: any) => r?.id).filter(Boolean));
+                  const pendingIdSet = new Set(pendingIds);
+                  const unsyncedPending = localItems.filter(
+                    (l: any) => l?.id && pendingIdSet.has(l.id) && !remoteIdSet.has(l.id)
+                  );
+
+                  if (unsyncedPending.length > 0) {
+                    const merged = [...remoteItems, ...unsyncedPending];
                     setStorageItem(`goshala_erp_${tableName}`, merged);
                     try {
                       localStorage.setItem(`goshala_erp_${tableName}_updatedAt`, String(Date.now()));
                     } catch {}
-                    syncTableToFirestore(tableName, merged);
-                    if (tableName === 'vouchers') {
+                    syncTableToFirestore(tableName, merged, unsyncedPending.map((u: any) => u.id));
+                    if (tableName === 'vouchers' || tableName === 'ledgers' || tableName === 'fys') {
                       GoshalaDB.recalculateLedgers();
                     }
                     window.dispatchEvent(new CustomEvent('goshala_db_updated', { detail: { table: tableName } }));
@@ -507,20 +528,24 @@ export class GoshalaDB {
                   }
                 }
 
-                // If remote has newer data or local was older, accept remote
-                if (remoteUpdatedAt >= localUpdatedAt || localUpdatedAt === 0) {
+                // If this local session wrote strictly newer data (e.g. an edit or delete), push it.
+                if (localUpdatedAt > remoteUpdatedAt) {
+                  syncTableToFirestore(tableName, localItems);
+                } else {
                   setStorageItem(`goshala_erp_${tableName}`, remoteItems);
                   try {
                     localStorage.setItem(`goshala_erp_${tableName}_updatedAt`, String(remoteUpdatedAt));
+                    localStorage.removeItem(`goshala_erp_${tableName}_pending_write`);
+                    localStorage.removeItem(`goshala_erp_${tableName}_pending_ids`);
                   } catch {}
-                  if (tableName === 'vouchers') {
+                  if (tableName === 'vouchers' || tableName === 'ledgers' || tableName === 'fys') {
                     GoshalaDB.recalculateLedgers();
                   }
                   window.dispatchEvent(new CustomEvent('goshala_db_updated', { detail: { table: tableName } }));
-                } else {
-                  // Local is strictly newer: push local data to Firestore
-                  syncTableToFirestore(tableName, localItems);
                 }
+              } else {
+                // Local and remote match — clear pending flags cleanly.
+                markTableSynced(tableName);
               }
             }
           }
